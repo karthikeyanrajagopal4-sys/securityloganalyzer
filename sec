@@ -1,0 +1,227 @@
+Python
+#!/usr/bin/env python3
+"""
+Lightweight security log analyzer for web access and authentication-style logs.
+Uses only the Python standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable
+
+
+# Matches Common/Combined Log Format:
+# 203.0.113.45 - admin [11/Dec/2026:14:22:01 +0000] "POST /wp-login.php HTTP/1.1" 401 512 "-" "sqlmap/1.7"
+APACHE_COMBINED_RE = re.compile(
+    r'^(?P<ip>\S+)\s+\S+\s+(?P<user>\S+)\s+\[(?P<ts>[^\]]+)\]\s+'
+    r'"(?P<method>[A-Z]+)\s+(?P<path>\S+)(?:\s+(?P<proto>[^"]+))?"\s+'
+    r'(?P<status>\d{3})\s+(?P<size>\S+)'
+    r'(?:\s+"(?P<referrer>[^"]*)"\s+"(?P<ua>[^"]*)")?'
+)
+
+# Matches generic syslog/auth lines containing an IPv4 address:
+# Dec 11 14:20:01 auth-srv sshd[1234]: Failed password for invalid user root from 198.51.100.22 port 54122 ssh2
+GENERIC_IP_RE = re.compile(r"\b(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\b")
+
+SUSPICIOUS_PATH_PATTERNS = [
+    re.compile(r"(?i)(\.\./|\.\.\\|%2e%2e)"),                    # Path traversal
+    re.compile(r"(?i)(/etc/passwd|/proc/self|win\.ini)"),         # Sensitive system files
+    re.compile(r"(?i)(\bunion\b.*\bselect\b|sleep\(|benchmark\()"), # SQLi probes
+    re.compile(r"(?i)(<script|javascript:|onerror=|onload=)"),    # XSS probes
+    re.compile(r"(?i)(/\.env|/\.git|/phpmyadmin|/wp-login\.php|/xmlrpc\.php)"), # Common targets
+]
+
+SUSPICIOUS_UA_PATTERNS = [
+    re.compile(r"(?i)(sqlmap|nikto|nmap|masscan|dirbuster|gobuster|ffuf|wpscan|acunetix|curl/|python-requests)"),
+]
+
+AUTH_FAILURE_PATTERNS = [
+    re.compile(r"(?i)(failed password|authentication failure|invalid user|unauthorized|login failed)"),
+]
+
+
+@dataclass
+class Alert:
+    rule: str
+    severity: str
+    ip: str
+    detail: str
+    sample: str
+
+
+def parse_timestamp(raw_ts: str | None) -> str | None:
+    if not raw_ts:
+        return None
+    # Apache format: 11/Dec/2026:14:22:01 +0000
+    for fmt in ("%d/%b/%Y:%H:%M:%S %z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw_ts, fmt).isoformat()
+        except ValueError:
+            continue
+    return raw_ts
+
+
+def analyze_lines(
+    lines: Iterable[str],
+    brute_force_threshold: int = 5,
+    scan_404_threshold: int = 10,
+) -> dict:
+    total_lines = 0
+    parsed_web_lines = 0
+    status_counts: Counter[str] = Counter()
+    ip_requests: Counter[str] = Counter()
+    ip_401_403: Counter[str] = Counter()
+    ip_404: Counter[str] = Counter()
+    ip_auth_failures: Counter[str] = Counter()
+    ip_timestamps: dict[str, list[str]] = defaultdict(list)
+    alerts: list[Alert] = []
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        total_lines += 1
+
+        web_match = APACHE_COMBINED_RE.match(line)
+        if web_match:
+            parsed_web_lines += 1
+            data = web_match.groupdict()
+            ip = data["ip"]
+            status = data["status"]
+            path = data["path"]
+            ua = data.get("ua") or ""
+            ts = parse_timestamp(data.get("ts"))
+
+            ip_requests[ip] += 1
+            status_counts[status] += 1
+            if ts:
+                ip_timestamps[ip].append(ts)
+
+            if status in ("401", "403"):
+                ip_401_403[ip] += 1
+            if status == "404":
+                ip_404[ip] += 1
+
+            for pat in SUSPICIOUS_PATH_PATTERNS:
+                if pat.search(path):
+                    alerts.append(
+                        Alert(
+                            rule="suspicious_path",
+                            severity="medium",
+                            ip=ip,
+                            detail=f"Matched path pattern '{pat.pattern}' on {data['method']} {path}",
+                            sample=line[:300],
+                        )
+                    )
+                    break
+
+            for pat in SUSPICIOUS_UA_PATTERNS:
+                if pat.search(ua):
+                    alerts.append(
+                        Alert(
+                            rule="suspicious_user_agent",
+                            severity="low",
+                            ip=ip,
+                            detail=f"Suspicious User-Agent: {ua[:120]}",
+                            sample=line[:300],
+                        )
+                    )
+                    break
+        else:
+            ip_match = GENERIC_IP_RE.search(line)
+            ip = ip_match.group("ip") if ip_match else "unknown"
+            ip_requests[ip] += 1
+            if any(pat.search(line) for pat in AUTH_FAILURE_PATTERNS):
+                ip_auth_failures[ip] += 1
+
+    # Aggregate IP-level behavioral alerts
+    all_ips = set(ip_requests) | set(ip_401_403) | set(ip_404) | set(ip_auth_failures)
+    for ip in sorted(all_ips):
+        failed_auths = ip_401_403[ip] + ip_auth_failures[ip]
+        if failed_auths >= brute_force_threshold:
+            alerts.append(
+                Alert(
+                    rule="brute_force_candidate",
+                    severity="high",
+                    ip=ip,
+                    detail=f"{failed_auths} failed auth / 401-403 responses (threshold: {brute_force_threshold})",
+                    sample="",
+                )
+            )
+
+        if ip_404[ip] >= scan_404_threshold:
+            alerts.append(
+                Alert(
+                    rule="directory_scan_candidate",
+                    severity="medium",
+                    ip=ip,
+                    detail=f"{ip_404[ip]} HTTP 404 responses (threshold: {scan_404_threshold})",
+                    sample="",
+                )
+            )
+
+    return {
+        "summary": {
+            "total_lines": total_lines,
+            "parsed_web_lines": parsed_web_lines,
+            "unique_ips": len(all_ips),
+            "alert_count": len(alerts),
+        },
+        "top_ips": ip_requests.most_common(10),
+        "status_codes": dict(status_counts.most_common()),
+        "alerts": [asdict(a) for a in alerts],
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Analyze security/access logs for suspicious activity.")
+    parser.add_argument("logfile", type=Path, help="Path to log file")
+    parser.add_argument("--brute-threshold", type=int, default=5, help="Failed auth count to flag")
+    parser.add_argument("--scan-threshold", type=int, default=10, help="404 count to flag")
+    parser.add_argument("--json", action="store_true", help="Output report as JSON")
+    args = parser.parse_args()
+
+    with args.logfile.open("r", encoding="utf-8", errors="replace") as fh:
+        report = analyze_lines(
+            fh,
+            brute_force_threshold=args.brute_threshold,
+            scan_threshold=args.scan_threshold,
+        )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return
+
+    s = report["summary"]
+    print(f"Lines: {s['total_lines']} (Web parsed: {s['parsed_web_lines']}) | Unique IPs: {s['unique_ips']} | Alerts: {s['alert_count']}")
+    print("\nTop IPs:")
+    for ip, count in report["top_ips"]:
+        print(f"  {ip:16s} {count}")
+
+    print("\nHTTP Status Codes:")
+    for code, count in report["status_codes"].items():
+        print(f"  {code}: {count}")
+
+    print("\nAlerts:")
+    if not report["alerts"]:
+        print("  None")
+    for alert in report["alerts"]:
+        print(f"  [{alert['severity'].upper()}] {alert['rule']} | IP={alert['ip']} | {alert['detail']}")
+
+
+if __name__ == "__main__":
+    main()
+How to Run It
+Bash
+# Human-readable summary
+python3 log_analyzer.py /var/log/nginx/access.log
+
+# Custom thresholds + JSON output for SIEM/pipeline ingestion
+python3 log_analyzer.py auth.log --brute-threshold 3 --json > report.json
